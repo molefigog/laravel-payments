@@ -143,11 +143,10 @@ return [
             ],
             'settings' => [
                 'paypal_currency' => 'USD',
-                // Charges in another currency are converted. LSL is pegged 1:1 to ZAR,
-                // so set fx_source_currency to ZAR if your rate source lacks LSL.
-                'fx_source_currency' => env('PAYPAL_FX_SOURCE'),
+                // LSL is pegged 1:1 to ZAR; use ZAR as the FX base for ZAR/LSL charges.
+                'fx_source_currency' => env('PAYPAL_FX_SOURCE', 'ZAR'),
                 'fx_markup' => env('PAYPAL_FX_MARKUP', 0.04),
-                'fx_fallback_rate' => env('PAYPAL_FX_FALLBACK_RATE'),
+                'fx_fallback_rate' => env('PAYPAL_FX_FALLBACK_RATE', 0.055),
                 'fx_api_key' => env('CURRENCY_API_KEY'),
             ],
         ],
