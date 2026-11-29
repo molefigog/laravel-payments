@@ -14,7 +14,7 @@
         <q-btn icon="close" flat round dense :disable="state.step === STEPS.CHARGING" @click="close" />
       </q-card-section>
 
-      <!-- choose gateway + phone -->
+      <!-- choose gateway and required customer details -->
       <q-card-section v-if="state.step === STEPS.IDLE">
         <div v-if="!choices.length" class="text-grey-7">No payment methods are available.</div>
 
@@ -33,16 +33,42 @@
           </q-item>
         </q-list>
 
+        <q-select
+          v-if="selected && isCpay && !gatewayHasFixedMethod"
+          v-model="cpayMethod"
+          class="q-mt-md"
+          :options="cpayMethods"
+          option-label="label"
+          option-value="value"
+          emit-value
+          map-options
+          label="Payment type"
+          outlined
+          dense
+        />
+
         <q-input
           v-if="selected && needsPhone"
-          v-model="msisdn"
+          v-model.trim="msisdn"
           class="q-mt-md"
           type="tel"
           label="Mobile number"
           outlined
           dense
-          autofocus
+          autocomplete="tel"
           :rules="[(v) => !!v || 'Enter your mobile number']"
+        />
+
+        <q-input
+          v-if="needsEmail"
+          v-model.trim="emailAddress"
+          class="q-mt-md"
+          type="email"
+          label="Email address"
+          outlined
+          dense
+          autocomplete="email"
+          :rules="[(v) => !!v || 'Enter your email address', (v) => !v || /^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$/.test(v) || 'Enter a valid email address']"
         />
 
         <q-btn
@@ -69,26 +95,27 @@
         <q-btn class="q-mt-md" flat no-caps label="Cancel" @click="cancel" />
       </q-card-section>
 
-      <!-- OTP -->
+      <!-- CPay OTP -->
       <q-card-section v-else-if="state.step === STEPS.OTP">
         <div>{{ state.message || 'Enter the code we sent to your phone.' }}</div>
-        <q-input v-model="otp" class="q-mt-md" label="OTP" inputmode="numeric" outlined dense autofocus @keyup.enter="submitOtp" />
-        <q-btn class="full-width q-mt-md" color="primary" unelevated label="Confirm" :loading="state.busy" :disable="!otp" @click="submitOtp" />
+        <q-input v-model.trim="otp" class="q-mt-md" label="OTP" inputmode="numeric" outlined dense autofocus @keyup.enter="submitOtp" />
+        <q-btn class="full-width q-mt-md" color="primary" unelevated label="Confirm" :loading="state.busy" :disable="!otp || state.busy" @click="submitOtp" />
       </q-card-section>
 
-      <!-- redirecting (PayPal) -->
+      <!-- PayPal approval (PayPal may offer guest card checkout on its hosted page) -->
       <q-card-section v-else-if="state.step === STEPS.REDIRECTING" class="text-center q-py-lg">
         <q-spinner size="40px" color="primary" />
-        <div class="q-mt-md">Taking you to complete the payment...</div>
-        <q-btn v-if="state.redirectUrl" class="q-mt-md" flat no-caps label="Continue" :href="state.redirectUrl" />
+        <div class="q-mt-md">Continue to PayPal to pay with your account or, if available, as a guest with a debit or credit card.</div>
+        <q-btn v-if="state.redirectUrl" class="q-mt-md" color="primary" unelevated no-caps label="Continue to secure checkout" :href="state.redirectUrl" />
       </q-card-section>
 
-      <!-- card iframe -->
+      <!-- CPay card iframe -->
       <q-card-section v-else-if="state.step === STEPS.HTML">
         <iframe
           :srcdoc="state.html"
           sandbox="allow-forms allow-scripts allow-same-origin allow-popups allow-top-navigation-by-user-activation"
           style="width: 100%; height: 420px; border: 0"
+          title="Secure card payment"
         />
       </q-card-section>
 
@@ -134,10 +161,10 @@ const props = defineProps({
   amount: { type: Number, default: undefined }, // only when the server has no ProductResolver
   description: { type: String, default: undefined },
   currency: { type: String, default: undefined },
-  gateways: { type: Array, default: () => [] }, // limit to these slugs; empty = all
+  gateways: { type: Array, default: () => [] }, // limit to slugs; e.g. ['paypal', 'paypal-card', 'cpay-card']
   defaultMsisdn: { type: String, default: '' },
   returnUrl: { type: String, default: undefined },
-  email: { type: String, default: undefined },
+  email: { type: String, default: '' },
   baseUrl: { type: String, default: '/api/payments' },
   headers: { type: [Object, Function], default: () => ({}) },
   credentials: { type: String, default: 'same-origin' },
@@ -156,21 +183,45 @@ const { state, STEPS, loadGateways, start, confirmOtp, keepWaiting, resume, rese
 
 const selected = ref(null);
 const msisdn = ref(props.defaultMsisdn);
+const emailAddress = ref(props.email);
+const cpayMethod = ref('mobile');
 const otp = ref('');
+const cpayMethods = [
+  { label: 'Mobile (OTP)', value: 'mobile' },
+  { label: 'Debit or credit card', value: 'card' },
+];
 
 const choices = computed(() =>
   props.gateways.length ? state.gateways.filter((g) => props.gateways.includes(g.slug)) : state.gateways
 );
-const current = computed(() => state.gateways.find((g) => g.slug === selected.value));
-const needsPhone = computed(() => current.value && current.value.driver !== 'paypal');
-const canPay = computed(() => !!selected.value && (!needsPhone.value || !!msisdn.value));
+const current = computed(() => choices.value.find((g) => g.slug === selected.value));
+const isCpay = computed(() => current.value?.driver === 'cpay');
+const isPaypal = computed(() => current.value?.driver === 'paypal');
+const gatewayHasFixedMethod = computed(() => /(?:^|[-_])(card|mobile)(?:$|[-_])/i.test(current.value?.slug || ''));
+const effectiveCpayMethod = computed(() => {
+  if (!isCpay.value) return null;
+  if (/card/i.test(current.value?.slug || '') || /card/i.test(current.value?.name || '')) return 'card';
+  if (/mobile/i.test(current.value?.slug || '') || /mobile/i.test(current.value?.name || '')) return 'mobile';
+  return cpayMethod.value;
+});
+const needsPhone = computed(() => isCpay.value || (!isPaypal.value && current.value));
+const needsEmail = computed(() => isCpay.value && effectiveCpayMethod.value === 'card');
+const canPay = computed(() => !!selected.value
+  && (!needsPhone.value || !!msisdn.value.trim())
+  && (!needsEmail.value || /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(emailAddress.value.trim())));
 const payLabel = computed(() => (current.value ? `Pay with ${current.value.name}` : 'Choose a payment method'));
+
+watch(selected, () => {
+  cpayMethod.value = /card/i.test(current.value?.slug || '') || /card/i.test(current.value?.name || '') ? 'card' : 'mobile';
+});
 
 watch(
   () => props.modelValue,
   async (open) => {
     if (!open) return;
     otp.value = '';
+    msisdn.value = props.defaultMsisdn;
+    emailAddress.value = props.email;
     try {
       await loadGateways();
     } catch {
@@ -191,20 +242,22 @@ watch(
 );
 
 function pay() {
+  if (!canPay.value) return;
   return start({
     gateway: selected.value,
     productIds: props.productIds.length ? props.productIds : undefined,
-    msisdn: needsPhone.value ? msisdn.value : undefined,
+    msisdn: needsPhone.value ? msisdn.value.trim() : undefined,
     amount: props.amount,
     description: props.description,
     currency: props.currency,
     returnUrl: props.returnUrl,
-    email: props.email,
+    email: needsEmail.value ? emailAddress.value.trim() : (props.email || undefined),
+    method: isCpay.value ? effectiveCpayMethod.value : undefined,
   });
 }
 
 function submitOtp() {
-  if (otp.value) confirmOtp(otp.value);
+  if (otp.value.trim()) confirmOtp(otp.value.trim());
 }
 
 function cancel() {
