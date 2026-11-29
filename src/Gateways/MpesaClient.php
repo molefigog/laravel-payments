@@ -2,95 +2,375 @@
 
 namespace Molefigog\Payments\Gateways;
 
-use Illuminate\Http\Client\PendingRequest;
-use Illuminate\Support\Facades\Http;
+use Exception;
+use GuzzleHttp\Client;
+use Illuminate\Support\Facades\Log;
 use InvalidArgumentException;
-use RuntimeException;
+use phpseclib4\Crypt\PublicKeyLoader;
+use Throwable;
 
-/**
- * Minimal Vodacom M-Pesa OpenAPI client (c2b + query). Ported from the working Musik VclController,
- * without the phpseclib dependency: the session/api key is encrypted with the provider's public key.
- */
 class MpesaClient
 {
+
+
     public const BASE_DOMAIN = 'https://openapi.m-pesa.com';
 
-    protected PendingRequest $http;
+    public const TRANSACT_TYPE = [
+        'c2b' => [
+            'name' => 'Consumer 2 Business',
+            'url' => 'c2bPayment/singleStage/',
+            'encryptSessionKey' => true,
+            'rules' => [],
+        ],
+        'b2c' => [
+            'name' => 'Business 2 Consumer',
+            'url' => 'b2cPayment/',
+            'encryptSessionKey' => true,
+            'rules' => [],
+        ],
+        'b2b' => [
+            'name' => 'Business 2 Business',
+            'url' => 'b2bPayment/',
+            'encryptSessionKey' => true,
+            'rules' => [],
+        ],
+        'rt' => [
+            'name' => 'Reverse Transaction',
+            'url' => 'reversal/',
+            'encryptSessionKey' => true,
+            'rules' => [],
+        ],
+        'query' => [
+            'name' => 'Query Transaction Status',
+            'url' => 'queryTransactionStatus/',
+            'encryptSessionKey' => true,
+            'rules' => [],
+        ],
+        'ddc' => [
+            'name' => 'Direct Debits create',
+            'url' => 'directDebitCreation/',
+            'encryptSessionKey' => true,
+            'rules' => [],
+        ],
+        'ddp' => [
+            'name' => 'Direct Debits payment',
+            'url' => 'directDebitPayment/',
+            'encryptSessionKey' => false,
+        ],
+    ];
 
-    /** @param array{api_key:string,public_key:string,env?:string,market?:string,service_provider_code?:?string,country?:string,currency?:string} $options */
-    public function __construct(protected array $options)
+    protected array $options;
+
+    protected Client $client;
+
+    protected ?string $sessionToken = null;
+
+    public function __construct(array $options, ?Client $client = null)
     {
-        foreach (['api_key', 'public_key'] as $required) {
-            if (empty($options[$required])) {
-                throw new InvalidArgumentException("M-Pesa $required is not configured.");
-            }
+        if (! array_key_exists('api_key', $options) || $options['api_key'] === null || $options['api_key'] === '') {
+            throw new InvalidArgumentException('api_key is required');
         }
 
-        $env = ($options['env'] ?? 'sandbox') === 'live' ? 'openapi' : 'sandbox';
+        if (! array_key_exists('public_key', $options) || $options['public_key'] === null || $options['public_key'] === '') {
+            throw new InvalidArgumentException('public_key is required');
+        }
+
+        $options['client_options'] = $options['client_options'] ?? [];
+        $options['persistent_session'] = (bool) ($options['persistent_session'] ?? false);
+        $options['service_provider_code'] = $options['service_provider_code'] ?? null;
+        $options['country'] = $options['country'] ?? null;
+        $options['currency'] = $options['currency'] ?? null;
+        $options['market'] = $options['market'] ?? 'vodacomLES';
+
+        $this->options = $options;
+        $this->client = $this->makeClient($this->options, $client);
+    }
+
+    public function setPublicKey(string $publicKey): self
+    {
+        $this->options['public_key'] = $publicKey;
+
+        return $this;
+    }
+
+    public function setApiKey(string $apiKey): self
+    {
+        $this->options['api_key'] = $apiKey;
+
+        return $this;
+    }
+
+    public function setSessionToken(?string $sessionToken): self
+    {
+        $this->sessionToken = $sessionToken;
+
+        return $this;
+    }
+
+    protected function makeClient(array $options, ?Client $client = null): Client
+    {
+        $env = $options['env'] ?? null;
+        $apiUrl = ($env === 'sandbox')
+            ? self::BASE_DOMAIN . '/sandbox'
+            : self::BASE_DOMAIN . '/openapi';
+
         $market = $options['market'] ?? 'vodacomLES';
+        $apiUrl .= "/ipg/v2/{$market}/";
 
-        $this->http = Http::baseUrl(self::BASE_DOMAIN."/$env/ipg/v2/$market/")
-            ->acceptJson()
-            ->withHeaders(['Origin' => '*'])
-            ->timeout(30);
+        return ($client instanceof Client)
+            ? $client
+            : new Client(array_merge([
+                'http_errors' => false,
+                'base_uri' => $apiUrl,
+                'headers' => [
+                    'Accept' => 'application/json',
+                    'Origin' => '*',
+                ],
+            ], $options['client_options']));
     }
 
-    public function c2b(array $data): array
+    protected function normalizePublicKey(string $key): string
     {
-        $token = $this->encrypt($this->sessionId());
+        $normalized = str_replace(["\r\n", '\n'], "\n", trim($key));
 
-        return $this->http
-            ->withHeaders(['Authorization' => "Bearer $token"])
-            ->post('c2bPayment/singleStage/', $this->withDefaults($data))
-            ->json() ?? [];
-    }
-
-    public function query(array $data): array
-    {
-        $token = $this->encrypt($this->sessionId());
-
-        return $this->http
-            ->withHeaders(['Authorization' => "Bearer $token"])
-            ->get('queryTransactionStatus/', $this->withDefaults($data))
-            ->json() ?? [];
-    }
-
-    protected function sessionId(): string
-    {
-        $response = $this->http
-            ->withHeaders(['Authorization' => 'Bearer '.$this->encrypt($this->options['api_key'])])
-            ->get('getSession/')
-            ->json() ?? [];
-
-        if (($response['output_ResponseCode'] ?? null) === 'INS-0' && ! empty($response['output_SessionID'])) {
-            return $response['output_SessionID'];
+        if (! str_contains($normalized, '-----BEGIN ') && ! str_contains($normalized, 'PUBLIC KEY')) {
+            $lines = chunk_split(preg_replace('/\s+/', '', $normalized) ?? '', 64, "\n");
+            $normalized = "-----BEGIN PUBLIC KEY-----\n" . trim($lines) . "\n-----END PUBLIC KEY-----";
         }
 
-        throw new RuntimeException($response['output_ResponseDesc'] ?? 'Unable to start an M-Pesa session.');
+        return $normalized;
     }
 
-    protected function withDefaults(array $data): array
+    public function encryptKey($key): string
     {
-        $data['input_ServiceProviderCode'] ??= $this->options['service_provider_code'] ?? null;
-        $data['input_Country'] ??= $this->options['country'] ?? 'LES';
-        $data['input_Currency'] ??= $this->options['currency'] ?? 'LSL';
+        $pem = $this->normalizePublicKey((string) $this->options['public_key']);
+        $pKey = PublicKeyLoader::load($pem);
+
+        $encrypted = '';
+        if (! openssl_public_encrypt((string) $key, $encrypted, $pKey)) {
+            throw new Exception('Unable to encrypt M-Pesa key with public key.');
+        }
+
+        return base64_encode($encrypted);
+    }
+
+    public function getSession(): array
+    {
+        $response = $this->client->get(
+            'getSession/',
+            ['headers' => ['Authorization' => "Bearer {$this->encryptKey($this->options['api_key'])}"]]
+        );
+
+        $status = $response->getStatusCode();
+        $decoded = json_decode((string) $response->getBody(), true);
+
+        if (! is_array($decoded)) {
+            return [
+                '_http_status' => $status,
+                '_raw' => mb_substr(trim(strip_tags((string) $response->getBody())), 0, 300),
+            ];
+        }
+
+        if (! isset($decoded['output_ResponseCode'])) {
+            $decoded['_http_status'] = $status;
+        }
+
+        return $decoded;
+    }
+
+    protected function getSessionToken($session = null): string
+    {
+        if ($session) {
+            return (string) $session;
+        }
+
+        if ($this->options['persistent_session'] === true && $this->sessionToken) {
+            return $this->sessionToken;
+        }
+
+        $resSession = $this->getSession();
+
+        Log::info('M-Pesa Session Response', $resSession);
+        Log::info('M-Pesa Session Token: ' . ($resSession['output_SessionID'] ?? 'NO TOKEN'));
+
+        if (isset($resSession['output_ResponseCode'])) {
+            if ($resSession['output_ResponseCode'] === 'INS-0' && ! empty($resSession['output_SessionID'])) {
+                if ($this->options['persistent_session'] === true) {
+                    $this->sessionToken = $resSession['output_SessionID'];
+                }
+
+                return (string) $resSession['output_SessionID'];
+            }
+
+            $responseCode = $resSession['output_ResponseCode'];
+            $responseDesc = $resSession['output_ResponseDesc'] ?? 'Error Processing Request';
+
+            throw new Exception($responseDesc, is_numeric($responseCode) ? (int) $responseCode : 0);
+        }
+
+        throw new Exception('Unexpected response structure: ' . json_encode($resSession));
+    }
+
+    protected function makeRequestData(array $data): array
+    {
+        $data['input_ServiceProviderCode'] = $data['input_ServiceProviderCode'] ?? $this->options['service_provider_code'];
+        $data['input_Country'] = $data['input_Country'] ?? $this->options['country'];
+        $data['input_Currency'] = $data['input_Currency'] ?? $this->options['currency'];
 
         return $data;
     }
 
-    protected function encrypt(string $value): string
+    protected function decodeResponse($response): array
     {
-        $key = trim($this->options['public_key']);
+        $status = $response->getStatusCode();
+        $decoded = json_decode((string) $response->getBody(), true);
 
-        if (! str_contains($key, 'BEGIN')) {
-            $key = "-----BEGIN PUBLIC KEY-----\n".chunk_split(preg_replace('/\s+/', '', $key), 64, "\n").'-----END PUBLIC KEY-----';
+        if (! is_array($decoded)) {
+            return [
+                '_http_status' => $status,
+                '_raw' => mb_substr(trim(strip_tags((string) $response->getBody())), 0, 300),
+            ];
         }
 
-        $public = openssl_pkey_get_public($key);
-        if ($public === false || ! openssl_public_encrypt($value, $encrypted, $public, OPENSSL_PKCS1_PADDING)) {
-            throw new RuntimeException('Could not encrypt the M-Pesa request key. Check the public key.');
+        if (! isset($decoded['output_ResponseCode'])) {
+            $decoded['_http_status'] = $status;
         }
 
-        return base64_encode($encrypted);
+        return $decoded;
+    }
+
+    public function query(array $data, $session = null): array
+    {
+        $sessionToken = $this->getSessionToken($session);
+        $transData = $this->makeRequestData($data);
+        $token = $this->encryptKey($sessionToken);
+
+        Log::info('QTS Request Data:', $transData);
+
+        $response = $this->client->get(
+            self::TRANSACT_TYPE['query']['url'],
+            [
+                'query' => $transData,
+                'headers' => [
+                    'Authorization' => "Bearer {$token}",
+                    'Content-Type' => 'application/json',
+                ],
+            ]
+        );
+
+        $responseData = $this->decodeResponse($response);
+
+        Log::info('QTS Response:', $responseData);
+
+        return $responseData;
+    }
+
+    public function c2b(array $data, $session = null): array
+    {
+        $sessionToken = $this->getSessionToken($session);
+        $transData = $this->makeRequestData($data);
+        $token = $this->encryptKey($sessionToken);
+
+        $response = $this->client->post(self::TRANSACT_TYPE['c2b']['url'], [
+            'json' => $transData,
+            'headers' => ['Authorization' => "Bearer {$token}"],
+        ]);
+
+        $responseData = $this->decodeResponse($response);
+
+        Log::info('Response from c2b API:', $responseData);
+
+        return $responseData;
+    }
+
+    public function b2c(array $data, $session = null): array
+    {
+        $url = self::TRANSACT_TYPE['b2c']['url'];
+
+        try {
+            $sessionToken = $this->getSessionToken($session);
+            $token = $this->encryptKey($sessionToken);
+            $transData = $this->makeRequestData($data);
+
+            $response = $this->client->post($url, [
+                'json' => $transData,
+                'headers' => ['Authorization' => "Bearer {$token}"],
+            ]);
+
+            $responseData = $this->decodeResponse($response);
+
+            Log::info('Response from b2c API:', [
+                'url' => $url,
+                'response' => $responseData,
+            ]);
+
+            return $responseData;
+        } catch (Throwable $e) {
+            Log::error('B2C API request failed: ' . $e->getMessage(), [
+                'url' => $url,
+                'data' => $data,
+                'session' => $session,
+            ]);
+
+            return ['error' => 'Request failed'];
+        }
+    }
+
+    public function b2b(array $data, $session = null): array
+    {
+        $sessionToken = $this->getSessionToken($session);
+        $token = $this->encryptKey($sessionToken);
+        $transData = $this->makeRequestData($data);
+
+        $response = $this->client->post(self::TRANSACT_TYPE['b2b']['url'], [
+            'json' => $transData,
+            'headers' => ['Authorization' => "Bearer {$token}"],
+        ]);
+
+        return $this->decodeResponse($response);
+    }
+
+    public function reverse(array $data, $session = null): array
+    {
+        $sessionToken = $this->getSessionToken($session);
+        $token = $this->encryptKey($sessionToken);
+        $transData = $this->makeRequestData($data);
+
+        $response = $this->client->put(self::TRANSACT_TYPE['rt']['url'], [
+            'json' => $transData,
+            'headers' => [
+                'Authorization' => "Bearer {$token}",
+                'Content-Type' => 'application/json',
+            ],
+        ]);
+
+        return $this->decodeResponse($response);
+    }
+
+    public function debit_create(array $data, $session = null): array
+    {
+        $sessionToken = $this->getSessionToken($session);
+        $token = $this->encryptKey($sessionToken);
+        $transData = $this->makeRequestData($data);
+
+        $response = $this->client->post(self::TRANSACT_TYPE['ddc']['url'], [
+            'json' => $transData,
+            'headers' => ['Authorization' => "Bearer {$token}"],
+        ]);
+
+        return $this->decodeResponse($response);
+    }
+
+    public function debit_payment(array $data, $session = null): array
+    {
+        $sessionToken = $this->getSessionToken($session);
+        $transData = $this->makeRequestData($data);
+
+        $response = $this->client->post(self::TRANSACT_TYPE['ddp']['url'], [
+            'json' => $transData,
+            'headers' => ['Authorization' => "Bearer {$sessionToken}"],
+        ]);
+
+        return $this->decodeResponse($response);
     }
 }
