@@ -115,17 +115,34 @@ class CpayGateway extends AbstractGateway
         ]];
 
         $json = $this->request('application/json')->post($this->base().'/api/cpaypayments/confirm', $payload)->json() ?? [];
+        $result = is_array($json['return'] ?? null) ? $json['return'] : $json;
 
-        if (in_array((string) ($json['statusCode'] ?? ''), self::OK_CODES, true)) {
+        // CPay's OTP response has appeared both as lower-camel JSON and as the
+        // capitalized `return` object used by its other endpoints. A successful
+        // transaction may also be identified by ReasonCode rather than a status
+        // code, so accept that documented terminal marker as authoritative.
+        $statusCode = $result['statusCode'] ?? $result['StatusCode'] ?? null;
+        $reasonCode = $result['reasonCode'] ?? $result['ReasonCode'] ?? null;
+        $success = in_array((string) $statusCode, self::OK_CODES, true)
+            || $reasonCode === 'TransactionComplete';
+
+        if ($success) {
+            $description = $result['description'] ?? $result['Description'] ?? 'Payment completed';
+            $cpayId = $result['cPayTransactionId'] ?? $result['CPayTransactionId'] ?? null;
+
             return GatewayResponse::completed(
-                $json['description'] ?? 'Payment completed',
+                $description,
                 $json,
                 null,
-                isset($json['cPayTransactionId']) ? (string) $json['cPayTransactionId'] : null,
+                $cpayId !== null ? (string) $cpayId : null,
             );
         }
 
-        return GatewayResponse::failed($json['description'] ?? 'The payment could not be confirmed.', $json, $json['statusCode'] ?? null);
+        return GatewayResponse::failed(
+            $result['description'] ?? $result['Description'] ?? 'The payment could not be confirmed.',
+            $json,
+            $statusCode !== null ? (string) $statusCode : ($reasonCode !== null ? (string) $reasonCode : null),
+        );
     }
 
     public function status(Charge $charge): GatewayResponse
